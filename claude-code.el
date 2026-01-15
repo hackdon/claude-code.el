@@ -1582,50 +1582,52 @@ identify OSC sequences that may be split across multiple chunks.
 Only bells outside OSC sequences trigger notifications.
 
 Performance: Uses fast path for inputs without bells (common case)."
-  ;; Fast path: no bell character → skip expensive parsing
-  (if (not (if (fboundp 'string-search)
-               (string-search "\007" input)
-             (string-match-p "\007" input)))
-      (funcall orig-fun process input)
+  ;; Always call original function first to ensure output is processed
+  (let ((result (funcall orig-fun process input)))
+    ;; Then do bell detection without entering buffer context
+    (when (and (if (fboundp 'string-search)
+                   (string-search "\007" input)
+                 (string-match-p "\007" input))
+               (claude-code--buffer-p (process-buffer process)))
+      ;; Access buffer-local variable through buffer object
+      (let* ((buf (process-buffer process))
+             (osc-active (buffer-local-value 'claude-code--vterm-osc-active buf))
+             (i 0)
+             (len (length input))
+             (new-osc-active osc-active))
+        (while (< i len)
+          (let ((char (aref input i)))
+            (cond
+             ;; OSC sequence start: ESC ]
+             ((and (= char ?\033)
+                   (< (1+ i) len)
+                   (= (aref input (1+ i)) ?\]))
+              (setq new-osc-active t)
+              (setq i (1+ i)))
 
-    ;; Slow path: contains bell → parse carefully
-    (when (claude-code--buffer-p (process-buffer process))
-      (with-current-buffer (process-buffer process)
-        ;; State machine for OSC tracking
-        (let ((i 0)
-              (len (length input)))
-          (while (< i len)
-            (let ((char (aref input i)))
-              (cond
-               ;; OSC sequence start: ESC ]
-               ((and (= char ?\033)
-                     (< (1+ i) len)
-                     (= (aref input (1+ i)) ?\]))
-                (setq claude-code--vterm-osc-active t)
-                (setq i (1+ i)))
+             ;; OSC sequence end: BEL or ST (ESC \)
+             ((and new-osc-active
+                   (or (= char ?\007)  ; BEL terminator
+                       (and (= char ?\033)
+                            (< (1+ i) len)
+                            (= (aref input (1+ i)) ?\\))))  ; ST terminator
+              (setq new-osc-active nil)
+              (when (= char ?\033) (setq i (1+ i)))
+              (when claude-code-debug-notifications
+                (message "[Claude] OSC sequence ended")))
 
-               ;; OSC sequence end: BEL or ST (ESC \)
-               ((and claude-code--vterm-osc-active
-                     (or (= char ?\007)  ; BEL terminator
-                         (and (= char ?\033)
-                              (< (1+ i) len)
-                              (= (aref input (1+ i)) ?\\))))  ; ST terminator
-                (setq claude-code--vterm-osc-active nil)
-                (when (= char ?\033) (setq i (1+ i)))
-                (when claude-code-debug-notifications
-                  (message "[Claude] OSC sequence ended")))
+             ;; Standalone BEL outside OSC
+             ((and (= char ?\007)
+                   (not new-osc-active))
+              (claude-code--notify-debounced nil)
+              (when claude-code-debug-notifications
+                (message "[Claude] Standalone bell detected")))))
 
-               ;; Standalone BEL outside OSC
-               ((and (= char ?\007)
-                     (not claude-code--vterm-osc-active))
-                (claude-code--notify-debounced nil)
-                (when claude-code-debug-notifications
-                  (message "[Claude] Standalone bell detected")))))
-
-            (setq i (1+ i)))))))
-
-    ;; Always call original function to process output
-    (funcall orig-fun process input))
+          (setq i (1+ i)))
+        ;; Update buffer-local variable
+        (with-current-buffer buf
+          (setq claude-code--vterm-osc-active new-osc-active))))
+    result))
 
 (defvar-local claude-code--vterm-multiline-buffer nil
   "Buffer for accumulating multi-line vterm output.")
