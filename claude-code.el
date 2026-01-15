@@ -146,6 +146,24 @@ to provide visual feedback when Claude is ready for input."
   :type 'function
   :group 'claude-code)
 
+(defcustom claude-code-notification-debounce-delay 0.3
+  "Delay in seconds to wait for output to settle before notifying.
+This prevents notification spam when Claude emits multiple bells
+during processing, and allows split OSC sequences to complete."
+  :type 'number
+  :group 'claude-code)
+
+(defcustom claude-code-notification-rate-limit 10.0
+  "Minimum seconds between notifications.
+Provides additional protection against notification spam."
+  :type 'number
+  :group 'claude-code)
+
+(defcustom claude-code-debug-notifications nil
+  "When non-nil, log notification events for debugging."
+  :type 'boolean
+  :group 'claude-code)
+
 (defcustom claude-code-confirm-kill t
   "Whether to ask for confirmation before killing Claude instances.
 
@@ -364,6 +382,17 @@ This is separate from Emacs' main variable `command-history' to prevent
 pollution when using `savehist-mode'.  Users can optionally save
 this history by adding `claude-code-command-history' to
 `savehist-additional-variables'.")
+
+(defvar claude-code--notification-timer nil
+  "Timer for debouncing notifications.")
+
+(defvar claude-code--last-notification-time 0
+  "Timestamp of last notification.")
+
+(defvar-local claude-code--vterm-osc-active nil
+  "Whether we're currently inside an OSC sequence.
+
+Buffer-local to track state independently per vterm buffer.")
 
 ;;;; Key bindings
 ;;;###autoload (autoload 'claude-code-command-map "claude-code")
@@ -637,7 +666,7 @@ _BACKEND is the terminal backend type (should be \\='eat)."
 
   ;; Configure bell handler - ensure eat-terminal exists
   (when (bound-and-true-p eat-terminal)
-    (eval '(setf (eat-term-parameter eat-terminal 'ring-bell-function) #'claude-code--notify)))
+    (eval '(setf (eat-term-parameter eat-terminal 'ring-bell-function) #'claude-code--notify-debounced)))
 
   ;; fix wonky initial terminal layout that happens sometimes if we show the buffer before claude is ready
   (sleep-for claude-code-startup-delay))
@@ -791,8 +820,8 @@ _BACKEND is the terminal backend type (should be \\='vterm)."
   (claude-code--ensure-vterm)
   (vterm-copy-mode -1)
   (setq-local cursor-type nil)
-  ;; Restore keybindings that were lost when vterm-copy-mode reset the keymap
-  (claude-code--term-setup-keymap 'vterm))
+  ;; Keymap restoration is handled by vterm-copy-mode-hook
+  )
 
 (cl-defmethod claude-code--term-in-read-only-p ((_backend (eql vterm)))
   "Check if vterm terminal is in read-only mode.
@@ -827,7 +856,13 @@ _BACKEND is the terminal backend type (should be \\='vterm)."
   ;; Set up bell detection advice
   (advice-add 'vterm--filter :around #'claude-code--vterm-bell-detector)
   ;; Set up multi-line buffering to prevent flickering
-  (advice-add 'vterm--filter :around #'claude-code--vterm-multiline-buffer-filter))
+  (advice-add 'vterm--filter :around #'claude-code--vterm-multiline-buffer-filter)
+  ;; Set up hook to restore keymap when exiting vterm-copy-mode
+  (add-hook 'vterm-copy-mode-hook
+            (lambda ()
+              (unless vterm-copy-mode  ; Only when exiting copy-mode
+                (claude-code--term-setup-keymap 'vterm)))
+            nil t))  ; buffer-local hook
 
 (cl-defmethod claude-code--term-customize-faces ((_backend (eql vterm)))
   "Apply face customizations for vterm terminal.
@@ -1128,6 +1163,12 @@ If FORCE-PROMPT is non-nil, always prompt even if no instances exist."
       (when (eq claude-code-terminal-backend 'vterm)
         (advice-remove 'vterm--filter #'claude-code--vterm-bell-detector)
         (advice-remove 'vterm--filter #'claude-code--vterm-multiline-buffer-filter))
+      ;; Cancel pending notification timer
+      (when claude-code--notification-timer
+        (cancel-timer claude-code--notification-timer)
+        (setq claude-code--notification-timer nil))
+      ;; Reset OSC state
+      (setq claude-code--vterm-osc-active nil)
       ;; Clean the window widths hash table
       (when claude-code--window-widths
         (clrhash claude-code--window-widths))
@@ -1496,28 +1537,95 @@ ARGS can contain additional arguments passed from the CLI."
       ;; Return hook response if any, otherwise nil
       hook-response)))
 
-(defun claude-code--notify (_terminal)
-  "Notify the user that Claude has finished and is awaiting input.
+(defun claude-code--notify-debounced (&optional _terminal)
+  "Trigger a debounced notification.
 
-TERMINAL is the eat terminal parameter (not used)."
-  (when claude-code-enable-notifications
-    (funcall claude-code-notification-function
-             "Claude Ready"
-             "Waiting for your response")))
+Cancels any pending notification and schedules a new one after
+`claude-code-notification-debounce-delay' seconds.  The notification
+will only fire if enough time has passed since the last one.
+
+TERMINAL is the eat terminal parameter (not used but kept for compatibility)."
+  ;; Cancel any pending timer
+  (when claude-code--notification-timer
+    (cancel-timer claude-code--notification-timer)
+    (setq claude-code--notification-timer nil))
+
+  (when claude-code-debug-notifications
+    (message "[Claude] Bell detected, scheduling notification (debounce: %.1fs)"
+             claude-code-notification-debounce-delay))
+
+  ;; Schedule new notification
+  (setq claude-code--notification-timer
+        (run-at-time claude-code-notification-debounce-delay nil
+                     (lambda ()
+                       (setq claude-code--notification-timer nil)
+                       (let ((now (float-time)))
+                         (when (>= (- now claude-code--last-notification-time)
+                                  claude-code-notification-rate-limit)
+                           (setq claude-code--last-notification-time now)
+                           (when claude-code-enable-notifications
+                             (funcall claude-code-notification-function
+                                      "Claude Ready"
+                                      "Waiting for your response"))
+                           (when claude-code-debug-notifications
+                             (message "[Claude] Notification fired"))))))))
 
 (defun claude-code--vterm-bell-detector (orig-fun process input)
-  "Detect bell characters in vterm output and trigger notifications.
+  "Detect bell characters with stateful OSC sequence tracking.
 
 ORIG-FUN is the original vterm--filter function.
 PROCESS is the vterm process.
-INPUT is the terminal output string."
-  (when (and (string-match-p "\007" input)
-             (claude-code--buffer-p (process-buffer process))
-             ;; Ignore bells in OSC sequences (terminal title updates)
-             (not (string-match-p "]0;.*\007" input)))
-    (claude-code--notify nil))
+INPUT is the terminal output string.
 
-  (funcall orig-fun process input))
+This detector maintains state across input chunks to correctly
+identify OSC sequences that may be split across multiple chunks.
+Only bells outside OSC sequences trigger notifications.
+
+Performance: Uses fast path for inputs without bells (common case)."
+  ;; Fast path: no bell character → skip expensive parsing
+  (if (not (if (fboundp 'string-search)
+               (string-search "\007" input)
+             (string-match-p "\007" input)))
+      (funcall orig-fun process input)
+
+    ;; Slow path: contains bell → parse carefully
+    (when (claude-code--buffer-p (process-buffer process))
+      (with-current-buffer (process-buffer process)
+        ;; State machine for OSC tracking
+        (let ((i 0)
+              (len (length input)))
+          (while (< i len)
+            (let ((char (aref input i)))
+              (cond
+               ;; OSC sequence start: ESC ]
+               ((and (= char ?\033)
+                     (< (1+ i) len)
+                     (= (aref input (1+ i)) ?\]))
+                (setq claude-code--vterm-osc-active t)
+                (setq i (1+ i)))
+
+               ;; OSC sequence end: BEL or ST (ESC \)
+               ((and claude-code--vterm-osc-active
+                     (or (= char ?\007)  ; BEL terminator
+                         (and (= char ?\033)
+                              (< (1+ i) len)
+                              (= (aref input (1+ i)) ?\\))))  ; ST terminator
+                (setq claude-code--vterm-osc-active nil)
+                (when (= char ?\033) (setq i (1+ i)))
+                (when claude-code-debug-notifications
+                  (message "[Claude] OSC sequence ended")))
+
+               ;; Standalone BEL outside OSC
+               ((and (= char ?\007)
+                     (not claude-code--vterm-osc-active))
+                (claude-code--notify-debounced nil)
+                (when claude-code-debug-notifications
+                  (message "[Claude] Standalone bell detected")))))
+
+            (setq i (1+ i)))))))
+
+    ;; Always call original function to process output
+    (funcall orig-fun process input))
 
 (defvar-local claude-code--vterm-multiline-buffer nil
   "Buffer for accumulating multi-line vterm output.")
